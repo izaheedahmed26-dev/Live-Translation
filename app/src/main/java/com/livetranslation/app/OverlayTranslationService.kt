@@ -4,6 +4,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -23,7 +24,7 @@ class OverlayTranslationService : Service() {
     private var liveClient: GeminiLiveClient? = null
     private var currentLang = "Hindi"
     private var apiKey = ""
-    private var modelId = "models/gemini-4-live-translate"
+    private var modelId = "models/gemini-2.5-flash-native-audio-preview-09-2025"
     private var isRunning = false
     private var statusText: TextView? = null
     private var toggleBtn: TextView? = null
@@ -34,7 +35,12 @@ class OverlayTranslationService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         apiKey = intent?.getStringExtra("api_key") ?: ""
         currentLang = intent?.getStringExtra("target_lang") ?: "Hindi"
-        modelId = intent?.getStringExtra("model_id") ?: "models/gemini-4-live-translate"
+        val incomingModel = intent?.getStringExtra("model_id")?.trim() ?: ""
+        modelId = if (incomingModel.isEmpty() || incomingModel.contains("gemini-4")) {
+            "models/gemini-2.5-flash-native-audio-preview-09-2025"
+        } else {
+            incomingModel
+        }
 
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, "lt_channel")
@@ -42,7 +48,12 @@ class OverlayTranslationService : Service() {
             .setContentText("Translating English → $currentLang")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .build()
-        startForeground(101, notification)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(101, notification)
+        }
 
         if (overlayView == null) showFloatingOverlay()
         startSession()
