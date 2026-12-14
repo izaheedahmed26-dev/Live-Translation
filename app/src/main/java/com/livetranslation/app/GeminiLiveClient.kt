@@ -41,7 +41,7 @@ class GeminiLiveClient(
                     .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
                     .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
                     .put("prefixPaddingMs", 100)
-                    .put("silenceDurationMs", 200)
+                    .put("silenceDurationMs", 250)
                 )
                 val setup = JSONObject().put("setup", JSONObject()
                     .put("model", cleanModel)
@@ -51,7 +51,7 @@ class GeminiLiveClient(
                     )
                     .put("realtimeInputConfig", vadConfig)
                     .put("systemInstruction", JSONObject().put("parts", JSONArray().put(
-                        JSONObject().put("text", "You are a real-time simultaneous voice dubber. Translate ONLY the latest incoming English phrase into concise, fast spoken $targetLanguage immediately. NEVER repeat any previous sentence. NEVER translate $targetLanguage back.")
+                        JSONObject().put("text", "You are a simultaneous voice interpreter. Translate ONLY new English speech into short, natural spoken $targetLanguage immediately. Never repeat a previous sentence. Ignore $targetLanguage audio.")
                     )))
                 )
                 ws.send(setup.toString())
@@ -86,6 +86,7 @@ class GeminiLiveClient(
             }
             val serverContent = root.optJSONObject("serverContent") ?: return
             if (serverContent.optBoolean("turnComplete", false)) {
+                muteMicUntilMs = maxOf(muteMicUntilMs, System.currentTimeMillis() + 550L)
                 onStatusChange("Ready ($targetLanguage)")
             }
             val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts") ?: return
@@ -93,8 +94,9 @@ class GeminiLiveClient(
                 val data = parts.optJSONObject(i)?.optJSONObject("inlineData")?.optString("data") ?: continue
                 if (data.isNotEmpty()) {
                     val bytes = Base64.decode(data, 0)
-                    val chunkMs = (bytes.size / 48L) + 200L
-                    muteMicUntilMs = System.currentTimeMillis() + chunkMs
+                    val audioMs = bytes.size / 48L
+                    val now = System.currentTimeMillis()
+                    muteMicUntilMs = maxOf(muteMicUntilMs, now) + audioMs + 300L
                     onStatusChange("Speaking $targetLanguage...")
                     audioTrack?.write(bytes, 0, bytes.size)
                 }
@@ -107,7 +109,7 @@ class GeminiLiveClient(
         audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
@@ -120,10 +122,7 @@ class GeminiLiveClient(
             )
             .setBufferSizeInBytes(outBuf)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .build().apply {
-                setVolume(AudioTrack.getMaxVolume())
-                play()
-            }
+            .build().apply { play() }
 
         val inBuf = maxOf(AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2, 4096)
         try {
