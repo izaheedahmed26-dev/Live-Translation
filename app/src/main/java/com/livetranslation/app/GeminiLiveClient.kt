@@ -1,163 +1,230 @@
 package com.livetranslation.app
 
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.Service
-import android.content.Intent
-import android.content.pm.ServiceInfo
-import android.graphics.Color
-import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
-import android.os.Build
-import android.os.IBinder
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.view.WindowManager
-import android.widget.LinearLayout
-import android.widget.TextView
-import androidx.core.app.NotificationCompat
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.util.Base64
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 
-class OverlayTranslationService : Service() {
-    private var windowManager: WindowManager? = null
-    private var overlayView: View? = null
-    private var liveClient: GeminiLiveClient? = null
-    private var currentLang = "Hindi"
-    private var apiKey = ""
-    private var modelId = "models/gemini-2.5-flash-native-audio-preview-09-2025"
-    private var isRunning = false
-    private var statusText: TextView? = null
-    private var subtitleText: TextView? = null
-    private var toggleBtn: TextView? = null
-    private var langBtn: TextView? = null
+class GeminiLiveClient(
+    private val apiKey: String,
+    private val targetLanguage: String,
+    private val modelId: String = "models/gemini-2.5-flash-native-audio-preview-09-2025",
+    private val onStatusChange: (String) -> Unit,
+    private val onCaptionUpdate: (String) -> Unit,
+    private val onError: (String) -> Unit
+) {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    private var webSocket: WebSocket? = null
+    private var audioRecord: AudioRecord? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        apiKey = intent?.getStringExtra("api_key") ?: ""
-        currentLang = intent?.getStringExtra("target_lang") ?: "Hindi"
-        val incomingModel = intent?.getStringExtra("model_id")?.trim() ?: ""
-        modelId = if (incomingModel.isEmpty() || incomingModel.contains("gemini-4")) {
-            "models/gemini-2.5-flash-native-audio-preview-09-2025"
-        } else {
-            incomingModel
+    @Volatile private var isStreaming = false
+    @Volatile private var isSetupDone = false
+    private var captureThread: Thread? = null
+    private val captionBuffer = StringBuilder()
+
+    fun start() {
+        if (isStreaming) return
+        isSetupDone = false
+        captionBuffer.clear()
+        onStatusChange("Connecting...")
+
+        val rawModel = modelId.trim()
+        val cleanModel = when {
+            rawModel.isEmpty() || rawModel.contains("gemini-4") ->
+                "models/gemini-2.5-flash-native-audio-preview-09-2025"
+            rawModel.startsWith("models/") -> rawModel
+            else -> "models/$rawModel"
         }
 
-        createNotificationChannel()
-        val notification = NotificationCompat.Builder(this, "lt_channel")
-            .setContentTitle("Live Subtitle Active")
-            .setContentText("Translating English → $currentLang")
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .build()
+        val url =
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(101, notification)
-        }
+        webSocket = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+            override fun onOpen(ws: WebSocket, res: Response) {
+                onStatusChange("Setting up...")
+                val vadConfig = JSONObject().put(
+                    "automaticActivityDetection",
+                    JSONObject()
+                        .put("disabled", false)
+                        .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                        .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                        .put("prefixPaddingMs", 80)
+                        .put("silenceDurationMs", 250)
+                )
+                val setup = JSONObject().put(
+                    "setup",
+                    JSONObject()
+                        .put("model", cleanModel)
+                        .put(
+                            "generationConfig",
+                            JSONObject()
+                                .put("responseModalities", JSONArray().put("TEXT"))
+                                .put("temperature", 0.2)
+                        )
+                        .put("realtimeInputConfig", vadConfig)
+                        .put(
+                            "systemInstruction",
+                            JSONObject().put(
+                                "parts",
+                                JSONArray().put(
+                                    JSONObject().put(
+                                        "text",
+                                        "You are a live subtitle translator. Translate incoming English speech immediately into natural, easy-to-read $targetLanguage text captions only. Output ONLY the $targetLanguage translation—no English, no notes, no formatting."
+                                    )
+                                )
+                            )
+                        )
+                )
+                ws.send(setup.toString())
+            }
 
-        if (overlayView == null) showFloatingOverlay()
-        startSession()
-        return START_STICKY
+            override fun onMessage(ws: WebSocket, text: String) {
+                handleMessage(text)
+            }
+
+            override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                handleMessage(bytes.utf8())
+            }
+
+            override fun onFailure(ws: WebSocket, t: Throwable, res: Response?) {
+                onError("Net: ${t.message?.take(25) ?: "Fail"}")
+                stop()
+            }
+
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                onError("Closed($code): ${reason.take(22)}")
+                stop()
+            }
+        })
     }
 
-    private fun startSession() {
-        liveClient?.stop()
-        subtitleText?.post {
-            subtitleText?.text = "Listening for English speech..."
+    private fun handleMessage(text: String) {
+        try {
+            val root = JSONObject(text)
+            if (root.has("setupComplete")) {
+                isSetupDone = true
+                startAudio()
+                return
+            }
+
+            root.optJSONObject("error")?.let {
+                onError("API: ${it.optString("message").take(26)}")
+                return
+            }
+
+            val serverContent = root.optJSONObject("serverContent") ?: return
+            val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts")
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    val chunk = parts.optJSONObject(i)?.optString("text") ?: continue
+                    if (chunk.isNotEmpty()) {
+                        if (captionBuffer.length > 260) {
+                            captionBuffer.delete(0, captionBuffer.length - 180)
+                        }
+                        captionBuffer.append(chunk)
+                        onCaptionUpdate(captionBuffer.toString().trim())
+                    }
+                }
+            }
+
+            if (serverContent.optBoolean("turnComplete", false)) {
+                captionBuffer.append(" ")
+                onStatusChange("Live ($targetLanguage)")
+            }
+        } catch (_: Exception) {
         }
-        liveClient = GeminiLiveClient(
-            apiKey = apiKey,
-            targetLanguage = currentLang,
-            modelId = modelId,
-            onStatusChange = { status -> statusText?.post { statusText?.text = status } },
-            onCaptionUpdate = { caption -> subtitleText?.post { subtitleText?.text = caption } },
-            onError = { err -> statusText?.post { statusText?.text = err } }
+    }
+
+    private fun startAudio() {
+        val inBuf = maxOf(
+            AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2,
+            3200
         )
-        liveClient?.start()
-        isRunning = true
-        toggleBtn?.post { toggleBtn?.text = "PAUSE" }
+        try {
+            audioRecord = AudioRecord(
+                MediaRecorder.AudioSource.UNPROCESSED,
+                16000,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                inBuf
+            )
+            if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+                audioRecord?.release()
+                audioRecord = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    16000,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    inBuf
+                )
+            }
+            audioRecord?.startRecording()
+            isStreaming = true
+            onStatusChange("Live ($targetLanguage)")
+
+            captureThread = Thread {
+                val buf = ByteArray(1600)
+                while (isStreaming) {
+                    val n = audioRecord?.read(buf, 0, buf.size) ?: -1
+                    if (n > 0 && isSetupDone) {
+                        var i = 0
+                        while (i + 1 < n) {
+                            val low = buf[i].toInt() and 0xFF
+                            val high = buf[i + 1].toInt()
+                            val sample = (high shl 8) or low
+                            val boosted = (sample * 2.0f).toInt().coerceIn(-32768, 32767)
+                            buf[i] = (boosted and 0xFF).toByte()
+                            buf[i + 1] = ((boosted shr 8) and 0xFF).toByte()
+                            i += 2
+                        }
+
+                        val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
+                        val msg = JSONObject().put(
+                            "realtimeInput",
+                            JSONObject().put(
+                                "mediaChunks",
+                                JSONArray().put(
+                                    JSONObject()
+                                        .put("mimeType", "audio/pcm;rate=16000")
+                                        .put("data", b64)
+                                )
+                            )
+                        )
+                        webSocket?.send(msg.toString())
+                    }
+                }
+            }.apply { start() }
+        } catch (_: SecurityException) {
+            onError("Mic denied")
+            stop()
+        }
     }
 
-    private fun stopSession() {
-        liveClient?.stop()
-        isRunning = false
-        toggleBtn?.post { toggleBtn?.text = "START" }
-        statusText?.post { statusText?.text = "Paused" }
+    fun stop() {
+        isStreaming = false
+        isSetupDone = false
+        try {
+            captureThread?.interrupt()
+            audioRecord?.stop()
+            audioRecord?.release()
+            webSocket?.close(1000, "Stop")
+        } catch (_: Exception) {
+        }
+        audioRecord = null
+        webSocket = null
     }
-
-    private fun showFloatingOverlay() {
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        val screenWidth = resources.displayMetrics.widthPixels
-        val boxWidth = (screenWidth * 0.88).toInt()
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(28, 20, 28, 22)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F0121622"))
-                cornerRadius = 32f
-                setStroke(2, Color.parseColor("#4F8EF7"))
-            }
-        }
-
-        statusText = TextView(this).apply {
-            text = "Connecting..."
-            setTextColor(Color.parseColor("#90CAF9"))
-            textSize = 11f
-        }
-
-        subtitleText = TextView(this).apply {
-            text = "Listening for English speech..."
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            maxLines = 4
-            setPadding(0, 10, 0, 12)
-        }
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-
-        toggleBtn = TextView(this).apply {
-            text = "PAUSE"
-            setTextColor(Color.BLACK)
-            textSize = 12f
-            setPadding(24, 10, 24, 10)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#64B5F6"))
-                cornerRadius = 20f
-            }
-            setOnClickListener { if (isRunning) stopSession() else startSession() }
-        }
-
-        langBtn = TextView(this).apply {
-            text = currentLang.uppercase()
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            setPadding(24, 10, 24, 10)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = 16 }
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#2E374D"))
-                cornerRadius = 20f
-            }
-            setOnClickListener {
-                currentLang = if (currentLang == "Hindi") "Tamil" else "Hindi"
-                text = currentLang.uppercase()
-                if (isRunning) startSession()
-            }
-        }
-
-        val closeBtn = TextView(this).apply {
-            text = "✕"
-            setTextColor(Color.parseColor("#FF8A80"))
-            textSize = 14f
-            setPadding(24, 10, 16, 10)
-            setOnClickListener { stopSelf() }
-        }
-
-        btnRow.addView(toggleBtn)
-        btnRow.addView(langBtn
+}
