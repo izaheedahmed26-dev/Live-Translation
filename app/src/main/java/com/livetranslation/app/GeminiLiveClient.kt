@@ -3,6 +3,7 @@ package com.livetranslation.app
 import android.media.*
 import android.util.Base64
 import okhttp3.*
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -45,6 +46,10 @@ class GeminiLiveClient(
 
             override fun onMessage(ws: WebSocket, text: String) {
                 handleMessage(text)
+            }
+
+            override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                handleMessage(bytes.utf8())
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, res: Response?) {
