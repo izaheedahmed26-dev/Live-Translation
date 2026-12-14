@@ -1,20 +1,13 @@
 package com.livetranslation.app
 
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.AudioTrack
-import android.media.MediaRecorder
+import android.media.*
 import android.util.Base64
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
+import okhttp3.*
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class GeminiLiveClient(
     private val apiKey: String,
@@ -24,43 +17,37 @@ class GeminiLiveClient(
     private val onError: (String) -> Unit
 ) {
     private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private var webSocket: WebSocket? = null
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
 
-    @Volatile private var isStreaming = false
-    @Volatile private var isSetupDone = false
-    @Volatile private var muteMicUntilMs = 0L
+    private val isStreaming = AtomicBoolean(false)
+    private val isSetupDone = AtomicBoolean(false)
+    private val isModelSpeaking = AtomicBoolean(false)
+
     private var captureThread: Thread? = null
 
     fun start() {
-        if (isStreaming) return
-        isSetupDone = false
-        muteMicUntilMs = 0L
+        if (isStreaming.get()) return
+
+        isSetupDone.set(false)
+        isModelSpeaking.set(false)
         onStatusChange("Connecting...")
 
-        val rawModel = modelId.trim()
-        val cleanModel = when {
-            rawModel.isEmpty() || rawModel.contains("gemini-4") ->
-                "models/gemini-2.5-flash-native-audio-preview-09-2025"
-            rawModel.startsWith("models/") -> rawModel
-            else -> "models/$rawModel"
-        }
-
-        val url =
-            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
+        val cleanModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
+        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
 
         webSocket = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+
             override fun onOpen(ws: WebSocket, res: Response) {
                 onStatusChange("Setting up...")
+
                 val setup = JSONObject().put(
-                    "setup",
-                    JSONObject()
+                    "setup", JSONObject()
                         .put("model", cleanModel)
                         .put(
                             "generationConfig",
@@ -73,7 +60,7 @@ class GeminiLiveClient(
                                 JSONArray().put(
                                     JSONObject().put(
                                         "text",
-                                        "You are a fast simultaneous voice interpreter. Translate ONLY incoming English speech into short, natural spoken $targetLanguage immediately. Never repeat any previous sentence. Ignore $targetLanguage audio."
+                                        "You are a real-time translator. Translate all English speech immediately into spoken $targetLanguage only. Do not add any extra words, explanations or greetings. Only speak the pure translation."
                                     )
                                 )
                             )
@@ -91,12 +78,12 @@ class GeminiLiveClient(
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, res: Response?) {
-                onError("Net: ${t.message?.take(25) ?: "Fail"}")
+                onError("Net: ${t.message?.take(40) ?: "Fail"}")
                 stop()
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                onError("Closed($code): ${reason.take(22)}")
+                onError("Closed($code): ${reason.take(30)}")
                 stop()
             }
         })
@@ -105,48 +92,68 @@ class GeminiLiveClient(
     private fun handleMessage(text: String) {
         try {
             val root = JSONObject(text)
+
+            // Setup complete
             if (root.has("setupComplete")) {
-                isSetupDone = true
+                isSetupDone.set(true)
                 startAudio()
                 return
             }
 
+            // API error
             root.optJSONObject("error")?.let {
-                onError("API: ${it.optString("message").take(26)}")
+                onError("API: ${it.optString("message").take(40)}")
                 return
             }
 
             val serverContent = root.optJSONObject("serverContent") ?: return
+
+            // Interrupted → clear playback immediately
+            if (serverContent.optBoolean("interrupted", false)) {
+                isModelSpeaking.set(false)
+                audioTrack?.let {
+                    it.pause()
+                    it.flush()
+                    it.play()
+                }
+                onStatusChange("Interrupted")
+                return
+            }
+
+            // Model finished speaking
             if (serverContent.optBoolean("turnComplete", false)) {
-                muteMicUntilMs = maxOf(muteMicUntilMs, System.currentTimeMillis() + 350L)
+                isModelSpeaking.set(false)
                 onStatusChange("Ready ($targetLanguage)")
             }
 
+            // Play audio chunks
             val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts") ?: return
+
             for (i in 0 until parts.length()) {
-                val data = parts.optJSONObject(i)
-                    ?.optJSONObject("inlineData")
-                    ?.optString("data") ?: continue
+                val inlineData = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
+                val data = inlineData.optString("data")
                 if (data.isNotEmpty()) {
-                    val bytes = Base64.decode(data, 0)
-                    val audioDurationMs = bytes.size / 48L
-                    muteMicUntilMs = maxOf(muteMicUntilMs, System.currentTimeMillis()) + audioDurationMs + 350L
+                    isModelSpeaking.set(true)
                     onStatusChange("Speaking $targetLanguage...")
-                    audioTrack?.write(bytes, 0, bytes.size)
+
+                    val bytes = Base64.decode(data, Base64.DEFAULT)
+                    audioTrack?.write(bytes, 0, bytes.size, AudioTrack.WRITE_BLOCKING)
                 }
             }
-        } catch (_: Exception) {
+
+        } catch (e: Exception) {
+            // ignore parse errors
         }
     }
 
     private fun startAudio() {
-        if (isStreaming) return
-
-        val outMin = AudioTrack.getMinBufferSize(
+        // ===== Playback (24 kHz) =====
+        val outBuf = AudioTrack.getMinBufferSize(
             24000,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
+
         audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -161,26 +168,34 @@ class GeminiLiveClient(
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(outMin * 2, 4096))
-            .build().apply { play() }
+            .setBufferSizeInBytes(outBuf * 4)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+            .apply { play() }
 
-        val inMin = AudioRecord.getMinBufferSize(
-            16000,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
+        // ===== Recording (16 kHz) =====
+        val inBuf = maxOf(
+            AudioRecord.getMinBufferSize(
+                16000,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ) * 2,
+            4096
         )
-        val inBuf = maxOf(inMin * 2, 4096)
 
         try {
+            // VOICE_COMMUNICATION → better Acoustic Echo Cancellation
             audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.UNPROCESSED,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 16000,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
                 inBuf
             )
+
             if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
                 audioRecord?.release()
+                // fallback
                 audioRecord = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
                     16000,
@@ -191,16 +206,20 @@ class GeminiLiveClient(
             }
 
             audioRecord?.startRecording()
-            isStreaming = true
+            isStreaming.set(true)
             onStatusChange("Ready ($targetLanguage)")
 
+            // Capture thread
             captureThread = Thread {
-                val buf = ByteArray(1600)
-                while (isStreaming) {
+                val buf = ByteArray(3200) // \~100ms
+
+                while (isStreaming.get()) {
                     val n = audioRecord?.read(buf, 0, buf.size) ?: -1
-                    val micOpen = System.currentTimeMillis() >= muteMicUntilMs
-                    if (n > 0 && isSetupDone && micOpen) {
+
+                    // ★★★ Main Fix: Model bolte time mic data mat bhejo ★★★
+                    if (n > 0 && isSetupDone.get() && !isModelSpeaking.get()) {
                         val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
+
                         val msg = JSONObject().put(
                             "realtimeInput",
                             JSONObject().put(
@@ -212,30 +231,54 @@ class GeminiLiveClient(
                                 )
                             )
                         )
+
                         webSocket?.send(msg.toString())
                     }
+
+                    // thoda delay taaki CPU 100% na le
+                    try {
+                        Thread.sleep(10)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
-            }.apply { start() }
-        } catch (_: SecurityException) {
-            onError("Mic denied")
+            }.apply {
+                priority = Thread.MAX_PRIORITY
+                start()
+            }
+
+        } catch (e: SecurityException) {
+            onError("Mic permission denied")
+            stop()
+        } catch (e: Exception) {
+            onError("Audio start failed: ${e.message?.take(30)}")
             stop()
         }
     }
 
     fun stop() {
-        isStreaming = false
-        isSetupDone = false
+        isStreaming.set(false)
+        isSetupDone.set(false)
+        isModelSpeaking.set(false)
+
         try {
             captureThread?.interrupt()
+            captureThread = null
+
             audioRecord?.stop()
             audioRecord?.release()
+            audioRecord = null
+
             audioTrack?.stop()
+            audioTrack?.flush()
             audioTrack?.release()
+            audioTrack = null
+
             webSocket?.close(1000, "Stop")
+            webSocket = null
         } catch (_: Exception) {
         }
-        audioRecord = null
-        audioTrack = null
-        webSocket = null
+
+        onStatusChange("Stopped")
     }
 }
