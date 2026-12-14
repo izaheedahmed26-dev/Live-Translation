@@ -22,11 +22,13 @@ class GeminiLiveClient(
 
     @Volatile private var isStreaming = false
     @Volatile private var isSetupDone = false
+    @Volatile private var muteMicUntilMs = 0L
     private var captureThread: Thread? = null
 
     fun start() {
         if (isStreaming) return
         isSetupDone = false
+        muteMicUntilMs = 0L
         onStatusChange("Connecting...")
         val cleanModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
         val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
@@ -34,23 +36,29 @@ class GeminiLiveClient(
         webSocket = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, res: Response) {
                 onStatusChange("Setting up...")
+                val vadConfig = JSONObject().put("automaticActivityDetection", JSONObject()
+                    .put("disabled", false)
+                    .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                    .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+                    .put("prefixPaddingMs", 100)
+                    .put("silenceDurationMs", 200)
+                )
                 val setup = JSONObject().put("setup", JSONObject()
                     .put("model", cleanModel)
-                    .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO")))
+                    .put("generationConfig", JSONObject()
+                        .put("responseModalities", JSONArray().put("AUDIO"))
+                        .put("temperature", 0.2)
+                    )
+                    .put("realtimeInputConfig", vadConfig)
                     .put("systemInstruction", JSONObject().put("parts", JSONArray().put(
-                        JSONObject().put("text", "Translate all English speech immediately into spoken $targetLanguage only.")
+                        JSONObject().put("text", "You are a real-time simultaneous voice dubber. Translate ONLY the latest incoming English phrase into concise, fast spoken $targetLanguage immediately. NEVER repeat any previous sentence. NEVER translate $targetLanguage back. If there is no new English speech, stay completely silent.")
                     )))
                 )
                 ws.send(setup.toString())
             }
 
-            override fun onMessage(ws: WebSocket, text: String) {
-                handleMessage(text)
-            }
-
-            override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                handleMessage(bytes.utf8())
-            }
+            override fun onMessage(ws: WebSocket, text: String) = handleMessage(text)
+            override fun onMessage(ws: WebSocket, bytes: ByteString) = handleMessage(bytes.utf8())
 
             override fun onFailure(ws: WebSocket, t: Throwable, res: Response?) {
                 onError("Net: ${t.message?.take(25) ?: "Fail"}")
@@ -76,12 +84,23 @@ class GeminiLiveClient(
                 onError("API: ${it.optString("message").take(26)}")
                 return
             }
-            val parts = root.optJSONObject("serverContent")?.optJSONObject("modelTurn")?.optJSONArray("parts") ?: return
+            val serverContent = root.optJSONObject("serverContent") ?: return
+            if (serverContent.optBoolean("turnComplete", false)) {
+                onStatusChange("Ready ($targetLanguage)")
+            }
+            val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts") ?: return
             for (i in 0 until parts.length()) {
                 val data = parts.optJSONObject(i)?.optJSONObject("inlineData")?.optString("data") ?: continue
                 if (data.isNotEmpty()) {
-                    onStatusChange("Speaking $targetLanguage...")
                     val bytes = Base64.decode(data, 0)
+                    // 24kHz 16-bit mono = 48 bytes per ms; block mic while audio plays + 250ms tail
+                    val playDurationMs = (bytes.size / 48L) + 250L
+                    val now = System.currentTimeMillis()
+                    muteMicUntilMs = maxOf(muteMicUntilMs, now) + (bytes.size / 48L)
+                    if (muteMicUntilMs - now < playDurationMs) {
+                        muteMicUntilMs = now + playDurationMs
+                    }
+                    onStatusChange("Speaking $targetLanguage...")
                     audioTrack?.write(bytes, 0, bytes.size)
                 }
             }
@@ -93,10 +112,10 @@ class GeminiLiveClient(
         audioTrack = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(24000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-            .setBufferSizeInBytes(outBuf * 2)
+            .setBufferSizeInBytes(outBuf)
             .build().apply { play() }
 
-        val inBuf = maxOf(AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2, 4096)
+        val inBuf = maxOf(AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), 2048)
         try {
             audioRecord = AudioRecord(MediaRecorder.AudioSource.UNPROCESSED, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, inBuf)
             if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
@@ -108,10 +127,11 @@ class GeminiLiveClient(
             onStatusChange("Ready ($targetLanguage)")
 
             captureThread = Thread {
-                val buf = ByteArray(3200)
+                val buf = ByteArray(1280)
                 while (isStreaming) {
                     val n = audioRecord?.read(buf, 0, buf.size) ?: -1
-                    if (n > 0 && isSetupDone) {
+                    val canSend = System.currentTimeMillis() >= muteMicUntilMs
+                    if (n > 0 && isSetupDone && canSend) {
                         val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
                         val msg = JSONObject().put("realtimeInput", JSONObject().put("mediaChunks", JSONArray().put(
                             JSONObject().put("mimeType", "audio/pcm;rate=16000").put("data", b64)
