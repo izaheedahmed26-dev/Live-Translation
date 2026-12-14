@@ -1,26 +1,13 @@
 package com.livetranslation.app
 
 import android.Manifest
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
-import android.graphics.PixelFormat
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.IBinder
 import android.provider.Settings
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.view.WindowManager
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -33,7 +20,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -72,28 +58,21 @@ fun LiveTranslationScreen() {
 
     var apiKey by remember { mutableStateOf(prefs.getString("api_key", "") ?: "") }
     var modelId by remember {
-        mutableStateOf(prefs.getString("model_id", "models/gemini-4-live-translate") ?: "models/gemini-4-live-translate")
+        mutableStateOf(
+            prefs.getString("model_id", "models/gemini-4-live-translate")
+                ?: "models/gemini-4-live-translate"
+        )
     }
     var targetLang by remember { mutableStateOf(prefs.getString("target_lang", "Hindi") ?: "Hindi") }
     var keyStatus by remember { mutableStateOf("Not verified") }
     var isVerifying by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(20.dp),
+        modifier = Modifier.fillMaxSize().padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Text(
-            text = "Live Translation",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold
-        )
-        Text(
-            text = "English → Hindi / Tamil Floating Voice Interpreter",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        Text("Live Translation", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+        Text("English → Hindi / Tamil Floating Voice Interpreter", style = MaterialTheme.typography.bodyMedium)
 
         OutlinedTextField(
             value = apiKey,
@@ -121,48 +100,28 @@ fun LiveTranslationScreen() {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(
                 onClick = {
-                    if (apiKey.isBlank()) {
-                        keyStatus = "Enter API Key first"
-                        return@Button
-                    }
+                    if (apiKey.isBlank()) { keyStatus = "Enter API Key first"; return@Button }
                     isVerifying = true
-                    scope.launch {
-                        keyStatus = verifyGeminiKey(apiKey)
-                        isVerifying = false
-                    }
+                    scope.launch { keyStatus = verifyGeminiKey(apiKey); isVerifying = false }
                 },
                 enabled = !isVerifying
-            ) {
-                Text(if (isVerifying) "Checking..." else "Verify Key")
-            }
-            Text(
-                text = keyStatus,
-                modifier = Modifier.padding(top = 12.dp),
-                style = MaterialTheme.typography.bodyMedium
-            )
+            ) { Text(if (isVerifying) "Checking..." else "Verify Key") }
+            Text(text = keyStatus, modifier = Modifier.padding(top = 12.dp))
         }
 
         Text("Output Spoken Language:", fontWeight = FontWeight.SemiBold)
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             FilterChip(
                 selected = targetLang == "Hindi",
-                onClick = {
-                    targetLang = "Hindi"
-                    prefs.edit().putString("target_lang", "Hindi").apply()
-                },
+                onClick = { targetLang = "Hindi"; prefs.edit().putString("target_lang", "Hindi").apply() },
                 label = { Text("Hindi (हिन्दी)") }
             )
             FilterChip(
                 selected = targetLang == "Tamil",
-                onClick = {
-                    targetLang = "Tamil"
-                    prefs.edit().putString("target_lang", "Tamil").apply()
-                },
+                onClick = { targetLang = "Tamil"; prefs.edit().putString("target_lang", "Tamil").apply() },
                 label = { Text("Tamil (தமிழ்)") }
             )
         }
-
-        Spacer(modifier = Modifier.height(8.dp))
 
         Button(
             onClick = {
@@ -177,12 +136,10 @@ fun LiveTranslationScreen() {
                     return@Button
                 }
                 if (!Settings.canDrawOverlays(context)) {
-                    val intent = Intent(
-                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:${context.packageName}")
+                    context.startActivity(
+                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
                     )
-                    context.startActivity(intent)
-                    Toast.makeText(context, "Allow 'Display over other apps' then tap Start again", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "Allow overlay permission then tap Start again", Toast.LENGTH_LONG).show()
                     return@Button
                 }
                 val serviceIntent = Intent(context, OverlayTranslationService::class.java).apply {
@@ -192,90 +149,22 @@ fun LiveTranslationScreen() {
                 }
                 ContextCompat.startForegroundService(context, serviceIntent)
             },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-        ) {
-            Text("Start Floating Translator")
-        }
+            modifier = Modifier.fillMaxWidth().height(52.dp)
+        ) { Text("Start Floating Translator") }
 
         OutlinedButton(
-            onClick = {
-                context.stopService(Intent(context, OverlayTranslationService::class.java))
-            },
+            onClick = { context.stopService(Intent(context, OverlayTranslationService::class.java)) },
             modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Stop Floating Translator")
-        }
+        ) { Text("Stop Floating Translator") }
     }
 }
 
 suspend fun verifyGeminiKey(apiKey: String): String = withContext(Dispatchers.IO) {
     try {
-        val url = URL("https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey")
-        val conn = (url.openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 8000
-            readTimeout = 8000
+        val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey")
+            .openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"; connectTimeout = 8000; readTimeout = 8000
         }
         if (conn.responseCode == 200) "Valid Key ✓" else "Invalid Key (${conn.responseCode})"
-    } catch (e: Exception) {
-        "Network Error"
-    }
+    } catch (e: Exception) { "Network Error" }
 }
-
-class OverlayTranslationService : Service() {
-    private var windowManager: WindowManager? = null
-    private var overlayView: View? = null
-    private var liveClient: GeminiLiveClient? = null
-    private var currentLang = "Hindi"
-    private var apiKey = ""
-    private var modelId = "models/gemini-4-live-translate"
-    private var isRunning = false
-    private var statusText: TextView? = null
-    private var toggleBtn: TextView? = null
-    private var langBtn: TextView? = null
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        apiKey = intent?.getStringExtra("api_key") ?: ""
-        currentLang = intent?.getStringExtra("target_lang") ?: "Hindi"
-        modelId = intent?.getStringExtra("model_id") ?: "models/gemini-4-live-translate"
-
-        createNotificationChannel()
-        val notification = NotificationCompat.Builder(this, "lt_channel")
-            .setContentTitle("Live Translation Active")
-            .setContentText("Translating English → $currentLang")
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-            .build()
-        startForeground(101, notification)
-
-        if (overlayView == null) {
-            showFloatingOverlay()
-        }
-        startSession()
-        return START_STICKY
-    }
-
-    private fun startSession() {
-        liveClient?.stop()
-        liveClient = GeminiLiveClient(
-            apiKey = apiKey,
-            targetLanguage = currentLang,
-            modelId = modelId,
-            onStatusChange = { status ->
-                statusText?.post { statusText?.text = status }
-            },
-            onError = { err ->
-                statusText?.post { statusText?.text = err }
-            }
-        )
-        liveClient?.start()
-        isRunning = true
-        toggleBtn?.post { toggleBtn?.text = "PAUSE" }
-    }
-
-    private fun stopSession() {
-        liveClient?.stop
-      
