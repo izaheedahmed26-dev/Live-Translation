@@ -6,6 +6,7 @@ import okhttp3.*
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 class GeminiLiveClient(
@@ -23,13 +24,18 @@ class GeminiLiveClient(
     @Volatile private var isStreaming = false
     @Volatile private var isSetupDone = false
     @Volatile private var muteMicUntilMs = 0L
+
+    private val playQueue = LinkedBlockingQueue<ByteArray>()
     private var captureThread: Thread? = null
+    private var playThread: Thread? = null
 
     fun start() {
         if (isStreaming) return
         isSetupDone = false
         muteMicUntilMs = 0L
+        playQueue.clear()
         onStatusChange("Connecting...")
+
         val cleanModel = if (modelId.startsWith("models/")) modelId else "models/$modelId"
         val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$apiKey"
 
@@ -86,7 +92,7 @@ class GeminiLiveClient(
             }
             val serverContent = root.optJSONObject("serverContent") ?: return
             if (serverContent.optBoolean("turnComplete", false)) {
-                muteMicUntilMs = maxOf(muteMicUntilMs, System.currentTimeMillis() + 550L)
+                muteMicUntilMs = maxOf(muteMicUntilMs, System.currentTimeMillis() + 600L)
                 onStatusChange("Ready ($targetLanguage)")
             }
             val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts") ?: return
@@ -95,34 +101,59 @@ class GeminiLiveClient(
                 if (data.isNotEmpty()) {
                     val bytes = Base64.decode(data, 0)
                     val audioMs = bytes.size / 48L
-                    val now = System.currentTimeMillis()
-                    muteMicUntilMs = maxOf(muteMicUntilMs, now) + audioMs + 300L
+                    muteMicUntilMs = maxOf(muteMicUntilMs, System.currentTimeMillis()) + audioMs + 350L
                     onStatusChange("Speaking $targetLanguage...")
-                    audioTrack?.write(bytes, 0, bytes.size)
+                    playQueue.offer(bytes)
                 }
             }
         } catch (_: Exception) {}
     }
 
     private fun startAudio() {
-        val outBuf = maxOf(AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2, 4096)
-        audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(24000)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(outBuf)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build().apply { play() }
+        val sampleRate = 24000
+        val minOut = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val outBuf = maxOf(minOut * 4, 8192)
+
+        audioTrack = AudioTrack(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build(),
+            AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build(),
+            outBuf,
+            AudioTrack.MODE_STREAM,
+            AudioManager.AUDIO_SESSION_ID_GENERATE
+        )
+
+        if (audioTrack?.state != AudioTrack.STATE_INITIALIZED) {
+            onError("AudioTrack init fail")
+            return
+        }
+        audioTrack?.setVolume(1.0f)
+        audioTrack?.play()
+
+        isStreaming = true
+
+        playThread = Thread {
+            while (isStreaming) {
+                try {
+                    val chunk = playQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                    if (audioTrack?.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                        audioTrack?.play()
+                    }
+                    val written = audioTrack?.write(chunk, 0, chunk.size, AudioTrack.WRITE_BLOCKING) ?: -1
+                    if (written < 0) {
+                        onError("Play err: $written")
+                    }
+                } catch (_: InterruptedException) {
+                    break
+                } catch (_: Exception) {}
+            }
+        }.apply { start() }
 
         val inBuf = maxOf(AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2, 4096)
         try {
@@ -132,14 +163,13 @@ class GeminiLiveClient(
                 audioRecord = AudioRecord(MediaRecorder.AudioSource.MIC, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, inBuf)
             }
             audioRecord?.startRecording()
-            isStreaming = true
             onStatusChange("Ready ($targetLanguage)")
 
             captureThread = Thread {
                 val buf = ByteArray(1600)
                 while (isStreaming) {
                     val n = audioRecord?.read(buf, 0, buf.size) ?: -1
-                    val canSend = System.currentTimeMillis() >= muteMicUntilMs
+                    val canSend = System.currentTimeMillis() >= muteMicUntilMs && playQueue.isEmpty()
                     if (n > 0 && isSetupDone && canSend) {
                         val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
                         val msg = JSONObject().put("realtimeInput", JSONObject().put("mediaChunks", JSONArray().put(
@@ -158,8 +188,10 @@ class GeminiLiveClient(
     fun stop() {
         isStreaming = false
         isSetupDone = false
+        playQueue.clear()
         try {
             captureThread?.interrupt()
+            playThread?.interrupt()
             audioRecord?.stop(); audioRecord?.release()
             audioTrack?.stop(); audioTrack?.release()
             webSocket?.close(1000, "Stop")
