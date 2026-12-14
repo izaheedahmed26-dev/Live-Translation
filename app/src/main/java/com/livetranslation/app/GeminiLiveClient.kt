@@ -51,7 +51,7 @@ class GeminiLiveClient(
                     )
                     .put("realtimeInputConfig", vadConfig)
                     .put("systemInstruction", JSONObject().put("parts", JSONArray().put(
-                        JSONObject().put("text", "You are a real-time simultaneous voice dubber. Translate ONLY the latest incoming English phrase into concise, fast spoken $targetLanguage immediately. NEVER repeat any previous sentence. NEVER translate $targetLanguage back. If there is no new English speech, stay completely silent.")
+                        JSONObject().put("text", "You are a real-time simultaneous voice dubber. Translate ONLY the latest incoming English phrase into concise, fast spoken $targetLanguage immediately. NEVER repeat any previous sentence. NEVER translate $targetLanguage back.")
                     )))
                 )
                 ws.send(setup.toString())
@@ -93,13 +93,8 @@ class GeminiLiveClient(
                 val data = parts.optJSONObject(i)?.optJSONObject("inlineData")?.optString("data") ?: continue
                 if (data.isNotEmpty()) {
                     val bytes = Base64.decode(data, 0)
-                    // 24kHz 16-bit mono = 48 bytes per ms; block mic while audio plays + 250ms tail
-                    val playDurationMs = (bytes.size / 48L) + 250L
-                    val now = System.currentTimeMillis()
-                    muteMicUntilMs = maxOf(muteMicUntilMs, now) + (bytes.size / 48L)
-                    if (muteMicUntilMs - now < playDurationMs) {
-                        muteMicUntilMs = now + playDurationMs
-                    }
+                    val chunkMs = (bytes.size / 48L) + 200L
+                    muteMicUntilMs = System.currentTimeMillis() + chunkMs
                     onStatusChange("Speaking $targetLanguage...")
                     audioTrack?.write(bytes, 0, bytes.size)
                 }
@@ -108,14 +103,29 @@ class GeminiLiveClient(
     }
 
     private fun startAudio() {
-        val outBuf = AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val outBuf = maxOf(AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2, 4096)
         audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
-            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(24000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(24000)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
             .setBufferSizeInBytes(outBuf)
-            .build().apply { play() }
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build().apply {
+                setVolume(AudioTrack.getMaxVolume())
+                play()
+            }
 
-        val inBuf = maxOf(AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), 2048)
+        val inBuf = maxOf(AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2, 4096)
         try {
             audioRecord = AudioRecord(MediaRecorder.AudioSource.UNPROCESSED, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, inBuf)
             if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
@@ -127,7 +137,7 @@ class GeminiLiveClient(
             onStatusChange("Ready ($targetLanguage)")
 
             captureThread = Thread {
-                val buf = ByteArray(1280)
+                val buf = ByteArray(1600)
                 while (isStreaming) {
                     val n = audioRecord?.read(buf, 0, buf.size) ?: -1
                     val canSend = System.currentTimeMillis() >= muteMicUntilMs
